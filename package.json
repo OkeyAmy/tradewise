@@ -1,0 +1,40 @@
+{
+  "name": "tradewise",
+  "license": "MIT",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Autonomous trading agent on Stellar that issues equity shares via Soroban, trades on the Stellar DEX (SDEX), and streams USDC dividends to shareholders.",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "soroban:test": "cargo test --manifest-path stellar/Cargo.toml",
+    "soroban:build": "cd stellar && stellar contract build",
+    "gen-keypairs": "tsx scripts/gen-keypairs.ts"
+  },
+  "dependencies": {
+    "@stellar/stellar-sdk": "^13.3.0",
+    "next": "^16.2.4",
+    "react": "^19.2.5",
+    "react-dom": "^19.2.5",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.2.4",
+    "@types/node": "^22.10.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "eslint": "^9.0.0",
+    "eslint-config-next": "^16.2.4",
+    "tailwindcss": "^4.2.4",
+    "tsx": "^4.21.0",
+    "typescript": "^5.6.0",
+    "vitest": "^3.1.4"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

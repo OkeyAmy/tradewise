@@ -1,0 +1,15 @@
+[package]
+name = "agent-treasury"
+version = "0.1.0"
+edition = "2021"
+description = "TradeWise autonomous trading agent share & dividend treasury on Stellar Soroban"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+soroban-sdk = { workspace = true }
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
