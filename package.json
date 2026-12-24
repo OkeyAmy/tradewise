@@ -13,7 +13,8 @@
     "test": "vitest run",
     "soroban:test": "cargo test --manifest-path stellar/Cargo.toml",
     "soroban:build": "cd stellar && stellar contract build",
-    "gen-keypairs": "tsx scripts/gen-keypairs.ts"
+    "gen-keypairs": "tsx scripts/gen-keypairs.ts",
+    "trader:dry": "tsx scripts/run-trader.ts --dry-run"
   },
   "dependencies": {
     "@stellar/stellar-sdk": "^13.3.0",
