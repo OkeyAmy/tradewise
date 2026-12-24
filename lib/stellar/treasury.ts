@@ -1,13 +1,17 @@
 import {
   Address,
   Contract,
+  hash,
+  Keypair,
   nativeToScVal,
   rpc,
   scValToNative,
   TransactionBuilder,
+  xdr,
   BASE_FEE,
 } from "@stellar/stellar-sdk";
-import { getStellarConfig } from "./config";
+import { getStellarConfig, parseStroops, stellarExpertTxUrl } from "./config";
+import { quoteFromOrderbook, type SdexOrderbookSnapshot, type SdexQuote } from "./sdex";
 
 export interface TreasuryConfigView {
   admin: string;
@@ -335,4 +339,233 @@ export async function buildClaimDividendTxXdr(
 
   const prepared = await server.prepareTransaction(tx);
   return prepared.toXDR();
+}
+
+
+export interface TradeMemoHashParams {
+  pair: string;
+  side: "buy" | "sell";
+  sizeStroops: bigint | string;
+  priceStroops: bigint | string;
+  pnlStroops: bigint | string;
+  snapshotFetchedAt: string;
+}
+
+export interface TradeMemoHashResult {
+  bytes: Uint8Array;
+  hex: string;
+  canonicalPayload: string;
+}
+
+export interface SdexSignalOptions {
+  tradeSizeUnits?: number;
+  maxSpreadBps?: number;
+  sideOverride?: "buy" | "sell";
+}
+
+export interface SdexTradeSignal {
+  pairSymbol: string;
+  side: "buy" | "sell";
+  shouldExecute: boolean;
+  reason: string;
+  quote: SdexQuote;
+  sizeStroops: bigint;
+  priceStroops: bigint;
+  pnlStroops: bigint;
+  snapshotFetchedAt: string;
+  memo: TradeMemoHashResult;
+}
+
+export function normalizeTradePairSymbol(pair: string): string {
+  const cleaned = pair.trim().toUpperCase().replace(/[^A-Z0-9_]+/g, "_").replace(/^_+|_+$/g, "");
+  if (!cleaned || cleaned.length > 32) {
+    throw new Error(`Invalid Soroban trade pair symbol: "${pair}"`);
+  }
+  return cleaned;
+}
+
+/**
+ * Compute a deterministic 32-byte SHA-256 `memo_hash` from trade parameters
+ * and the SDEX orderbook snapshot timestamp.
+ */
+export function computeTradeMemoHash(params: TradeMemoHashParams): TradeMemoHashResult {
+  const pairSymbol = normalizeTradePairSymbol(params.pair);
+  const size = BigInt(params.sizeStroops);
+  const price = BigInt(params.priceStroops);
+  const pnl = BigInt(params.pnlStroops);
+  const fetchedAt = params.snapshotFetchedAt.trim();
+  if (!fetchedAt) {
+    throw new Error("snapshotFetchedAt timestamp is required for deterministic memo_hash");
+  }
+  if (size <= 0n || price <= 0n) {
+    throw new Error("sizeStroops and priceStroops must be positive integers");
+  }
+
+  const canonicalPayload = [
+    "tradewise:v1",
+    `pair=${pairSymbol}`,
+    `side=${params.side}`,
+    `size=${size.toString()}`,
+    `price=${price.toString()}`,
+    `pnl=${pnl.toString()}`,
+    `fetchedAt=${fetchedAt}`,
+  ].join("|");
+
+  const digest = hash(Buffer.from(canonicalPayload, "utf8"));
+  const bytes = new Uint8Array(digest.buffer, digest.byteOffset, digest.byteLength);
+  return {
+    bytes,
+    hex: toHex(bytes),
+    canonicalPayload,
+  };
+}
+
+/**
+ * Evaluate a live SDEX orderbook snapshot and construct a deterministic trade signal
+ * with canonical 32-byte SHA-256 `memo_hash`.
+ */
+export function evaluateSdexTradeSignal(
+  book: SdexOrderbookSnapshot,
+  options: SdexSignalOptions = {},
+): SdexTradeSignal {
+  const tradeSizeUnits = options.tradeSizeUnits ?? 1_000;
+  const maxSpreadBps = options.maxSpreadBps ?? 100;
+  if (!Number.isFinite(tradeSizeUnits) || tradeSizeUnits <= 0) {
+    throw new Error("tradeSizeUnits must be a positive number");
+  }
+
+  const bidDepth = book.bids.reduce((acc, level) => acc + level.amount, 0);
+  const askDepth = book.asks.reduce((acc, level) => acc + level.amount, 0);
+  const side: "buy" | "sell" =
+    options.sideOverride ?? (bidDepth >= askDepth ? "buy" : "sell");
+
+  const inputAmount =
+    side === "buy" ? Number((tradeSizeUnits * book.bestAsk).toFixed(7)) : tradeSizeUnits;
+  const quote = quoteFromOrderbook(book, side, inputAmount);
+  const sizeStroops = parseStroops(tradeSizeUnits.toFixed(7));
+  const priceStroops = parseStroops(quote.executionPrice.toFixed(7));
+  const edgePriceDiff = Math.abs(book.midPrice - quote.executionPrice);
+  const estimatedEdgeUnits = Number((tradeSizeUnits * edgePriceDiff).toFixed(7));
+  const pnlStroops =
+    side === "sell"
+      ? parseStroops(estimatedEdgeUnits.toFixed(7))
+      : -parseStroops(estimatedEdgeUnits.toFixed(7));
+
+  const validBook = book.bestBid > 0 && book.bestAsk >= book.bestBid;
+  const withinSpread = book.spreadBps <= maxSpreadBps;
+  const shouldExecute = validBook && withinSpread;
+  const reason = !validBook
+    ? "Invalid or empty SDEX orderbook levels"
+    : !withinSpread
+      ? `Spread ${book.spreadBps} bps exceeds max threshold ${maxSpreadBps} bps`
+      : `Spread ${book.spreadBps} bps within ${maxSpreadBps} bps threshold (${side} bias)`;
+
+  const pairSymbol = normalizeTradePairSymbol(book.pair);
+  const memo = computeTradeMemoHash({
+    pair: pairSymbol,
+    side,
+    sizeStroops,
+    priceStroops,
+    pnlStroops,
+    snapshotFetchedAt: book.fetchedAt,
+  });
+
+  return {
+    pairSymbol,
+    side,
+    shouldExecute,
+    reason,
+    quote,
+    sizeStroops,
+    priceStroops,
+    pnlStroops,
+    snapshotFetchedAt: book.fetchedAt,
+    memo,
+  };
+}
+
+export interface SubmitRecordTradeParams {
+  operatorSecret: string;
+  signal: SdexTradeSignal;
+  contractId?: string;
+}
+
+export interface RecordTradeSubmissionResult {
+  txHash: string;
+  expertTxUrl: string;
+  tradeId: number | null;
+  operatorPublicKey: string;
+  memoHashHex: string;
+}
+
+/**
+ * Submit `record_trade(operator, pair, side, size_stroops, price_stroops, pnl_stroops, memo_hash)`
+ * to the deployed Soroban `AgentTreasuryContract` and await ledger confirmation.
+ */
+export async function submitRecordTrade(
+  params: SubmitRecordTradeParams,
+): Promise<RecordTradeSubmissionResult> {
+  const cfg = getStellarConfig();
+  const contractId = params.contractId?.trim() || cfg.treasuryContractId;
+  if (!contractId) {
+    throw new Error(
+      "NEXT_PUBLIC_TREASURY_CONTRACT_ID is not configured. Deploy stellar/contracts/agent-treasury first.",
+    );
+  }
+
+  const keypair = Keypair.fromSecret(params.operatorSecret.trim());
+  const operatorPublicKey = keypair.publicKey();
+  const server = new rpc.Server(cfg.sorobanRpcUrl);
+  const account = await server.getAccount(operatorPublicKey);
+  const contract = new Contract(contractId);
+
+  const tx = new TransactionBuilder(account, {
+    fee: BASE_FEE,
+    networkPassphrase: cfg.networkPassphrase,
+  })
+    .addOperation(
+      contract.call(
+        "record_trade",
+        new Address(operatorPublicKey).toScVal(),
+        xdr.ScVal.scvSymbol(params.signal.pairSymbol),
+        xdr.ScVal.scvSymbol(params.signal.side),
+        nativeToScVal(params.signal.sizeStroops, { type: "i128" }),
+        nativeToScVal(params.signal.priceStroops, { type: "i128" }),
+        nativeToScVal(params.signal.pnlStroops, { type: "i128" }),
+        xdr.ScVal.scvBytes(Buffer.from(params.signal.memo.bytes)),
+      ),
+    )
+    .setTimeout(60)
+    .build();
+
+  const prepared = await server.prepareTransaction(tx);
+  prepared.sign(keypair);
+
+  const sent = await server.sendTransaction(prepared);
+  if (sent.status === "ERROR") {
+    throw new Error(`Soroban sendTransaction failed (${sent.hash})`);
+  }
+
+  let tradeId: number | null = null;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const res = await server.getTransaction(sent.hash);
+    if (res.status === rpc.Api.GetTransactionStatus.SUCCESS) {
+      if (res.returnValue) {
+        tradeId = Number(scValToNative(res.returnValue));
+      }
+      break;
+    }
+    if (res.status === rpc.Api.GetTransactionStatus.FAILED) {
+      throw new Error(`Soroban record_trade failed on-chain (${sent.hash})`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1_500));
+  }
+
+  return {
+    txHash: sent.hash,
+    expertTxUrl: stellarExpertTxUrl(sent.hash, cfg),
+    tradeId,
+    operatorPublicKey,
+    memoHashHex: params.signal.memo.hex,
+  };
 }

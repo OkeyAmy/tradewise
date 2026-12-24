@@ -10,6 +10,11 @@ import {
 } from "../lib/stellar/config";
 import { computeSpreadBps, quoteFromOrderbook } from "../lib/stellar/sdex";
 import {
+  computeTradeMemoHash,
+  evaluateSdexTradeSignal,
+  normalizeTradePairSymbol,
+} from "../lib/stellar/treasury";
+import {
   generateStellarKeypair,
   isValidStellarPublicKey,
 } from "../lib/stellar/wallet";
@@ -76,5 +81,93 @@ describe("SDEX orderbook & quote math", () => {
 
     const sellQuote = quoteFromOrderbook(book, "sell", 1000);
     expect(sellQuote.estimatedOutput).toBeCloseTo(114.8, 4);
+  });
+});
+
+
+describe("Autonomous SDEX signal & canonical SHA-256 memo_hash", () => {
+  const sampleBook = {
+    pair: "XLM/USDC",
+    baseCode: "XLM",
+    quoteCode: "USDC",
+    network: "testnet",
+    source: "testnet-reference" as const,
+    bestBid: 0.1148,
+    bestAsk: 0.1152,
+    midPrice: 0.115,
+    spreadBps: computeSpreadBps(0.1148, 0.1152),
+    bids: [
+      { price: 0.1148, amount: 80000 },
+      { price: 0.1145, amount: 50000 },
+    ],
+    asks: [{ price: 0.1152, amount: 40000 }],
+    fetchedAt: "2026-06-15T12:00:00.000Z",
+  };
+
+  it("computes a deterministic 32-byte SHA-256 memo_hash from trade params and snapshot timestamp", () => {
+    expect(normalizeTradePairSymbol("XLM/USDC")).toBe("XLM_USDC");
+
+    const first = computeTradeMemoHash({
+      pair: "XLM/USDC",
+      side: "buy",
+      sizeStroops: 10_000_000_000n,
+      priceStroops: 1_152_000n,
+      pnlStroops: -2_000_000n,
+      snapshotFetchedAt: "2026-06-15T12:00:00.000Z",
+    });
+    const second = computeTradeMemoHash({
+      pair: "XLM_USDC",
+      side: "buy",
+      sizeStroops: "10000000000",
+      priceStroops: "1152000",
+      pnlStroops: "-2000000",
+      snapshotFetchedAt: "2026-06-15T12:00:00.000Z",
+    });
+
+    expect(first.bytes).toBeInstanceOf(Uint8Array);
+    expect(first.bytes.length).toBe(32);
+    expect(first.hex).toMatch(/^[0-9a-f]{64}$/);
+    expect(first.hex).toBe(second.hex);
+
+    const changedTimestamp = computeTradeMemoHash({
+      pair: "XLM/USDC",
+      side: "buy",
+      sizeStroops: 10_000_000_000n,
+      priceStroops: 1_152_000n,
+      pnlStroops: -2_000_000n,
+      snapshotFetchedAt: "2026-06-15T12:00:01.000Z",
+    });
+    expect(changedTimestamp.hex).not.toBe(first.hex);
+    expect(() =>
+      computeTradeMemoHash({
+        pair: "XLM/USDC",
+        side: "buy",
+        sizeStroops: 0n,
+        priceStroops: 1_152_000n,
+        pnlStroops: 0n,
+        snapshotFetchedAt: "2026-06-15T12:00:00.000Z",
+      }),
+    ).toThrow();
+  });
+
+  it("evaluates SDEX spreads, orderbook depth bias, and spread threshold gating", () => {
+    const readySignal = evaluateSdexTradeSignal(sampleBook, {
+      tradeSizeUnits: 500,
+      maxSpreadBps: 50,
+    });
+    expect(readySignal.shouldExecute).toBe(true);
+    expect(readySignal.pairSymbol).toBe("XLM_USDC");
+    expect(readySignal.side).toBe("buy");
+    expect(readySignal.sizeStroops).toBe(5_000_000_000n);
+    expect(readySignal.memo.bytes.length).toBe(32);
+
+    const gatedSignal = evaluateSdexTradeSignal(sampleBook, {
+      tradeSizeUnits: 500,
+      maxSpreadBps: 10,
+      sideOverride: "sell",
+    });
+    expect(gatedSignal.shouldExecute).toBe(false);
+    expect(gatedSignal.side).toBe("sell");
+    expect(gatedSignal.reason).toContain("exceeds max threshold");
   });
 });
