@@ -7,7 +7,7 @@ import {
   TransactionBuilder,
   BASE_FEE,
 } from "@stellar/stellar-sdk";
-import { getStellarConfig } from "./config";
+import { getStellarConfig, stellarExpertTxUrl } from "./config";
 
 export interface TreasuryConfigView {
   admin: string;
@@ -276,6 +276,7 @@ export async function getTreasurySnapshot(): Promise<TreasurySnapshot> {
 export async function buildBuySharesTxXdr(
   buyerPublicKey: string,
   numShares: number,
+  serverOverride?: Pick<rpc.Server, "getAccount" | "prepareTransaction">,
 ): Promise<string> {
   const cfg = getStellarConfig();
   if (!cfg.treasuryContractId) {
@@ -284,7 +285,7 @@ export async function buildBuySharesTxXdr(
     );
   }
 
-  const server = new rpc.Server(cfg.sorobanRpcUrl);
+  const server = serverOverride ?? new rpc.Server(cfg.sorobanRpcUrl);
   const account = await server.getAccount(buyerPublicKey);
   const contract = new Contract(cfg.treasuryContractId);
 
@@ -311,6 +312,7 @@ export async function buildBuySharesTxXdr(
  */
 export async function buildClaimDividendTxXdr(
   shareholderPublicKey: string,
+  serverOverride?: Pick<rpc.Server, "getAccount" | "prepareTransaction">,
 ): Promise<string> {
   const cfg = getStellarConfig();
   if (!cfg.treasuryContractId) {
@@ -319,7 +321,7 @@ export async function buildClaimDividendTxXdr(
     );
   }
 
-  const server = new rpc.Server(cfg.sorobanRpcUrl);
+  const server = serverOverride ?? new rpc.Server(cfg.sorobanRpcUrl);
   const account = await server.getAccount(shareholderPublicKey);
   const contract = new Contract(cfg.treasuryContractId);
 
@@ -335,4 +337,111 @@ export async function buildClaimDividendTxXdr(
 
   const prepared = await server.prepareTransaction(tx);
   return prepared.toXDR();
+}
+
+export interface SorobanSubmitResult {
+  txHash: string;
+  status: "CONFIRMED";
+  ledger?: number;
+  returnValue?: unknown;
+  explorerUrl: string;
+}
+
+export interface SubmitSorobanOptions {
+  server?: Pick<rpc.Server, "sendTransaction" | "getTransaction">;
+  maxPollAttempts?: number;
+  pollIntervalMs?: number;
+  networkPassphrase?: string;
+}
+
+/**
+ * Submit a Freighter-signed Soroban transaction XDR and poll `getTransaction`
+ * until the ledger confirms (`SUCCESS`) or rejects (`FAILED`) it.
+ */
+export async function submitSignedSorobanXdr(
+  signedXdr: string,
+  options: SubmitSorobanOptions = {},
+): Promise<SorobanSubmitResult> {
+  const cfg = getStellarConfig();
+  const passphrase = options.networkPassphrase ?? cfg.networkPassphrase;
+  const server = options.server ?? new rpc.Server(cfg.sorobanRpcUrl);
+  const parsedTx = TransactionBuilder.fromXDR(signedXdr, passphrase);
+
+  const sent = await server.sendTransaction(parsedTx);
+  if (sent.status === "ERROR" || sent.status === "TRY_AGAIN_LATER") {
+    throw new Error(`Soroban RPC rejected transaction (${sent.status}).`);
+  }
+
+  const maxAttempts = options.maxPollAttempts ?? 20;
+  const pollIntervalMs = options.pollIntervalMs ?? 1_000;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const txStatus = await server.getTransaction(sent.hash);
+    if (txStatus.status === rpc.Api.GetTransactionStatus.SUCCESS) {
+      let returnValue: unknown;
+      if ("returnValue" in txStatus && txStatus.returnValue) {
+        try {
+          const decoded = scValToNative(txStatus.returnValue);
+          returnValue = typeof decoded === "bigint" ? decoded.toString() : decoded;
+        } catch {
+          returnValue = undefined;
+        }
+      }
+      return {
+        txHash: sent.hash,
+        status: "CONFIRMED",
+        ledger: "ledger" in txStatus ? txStatus.ledger : undefined,
+        returnValue,
+        explorerUrl: stellarExpertTxUrl(sent.hash, cfg),
+      };
+    }
+
+    if (txStatus.status === rpc.Api.GetTransactionStatus.FAILED) {
+      throw new Error(`Soroban transaction failed on-chain (${sent.hash}).`);
+    }
+
+    if (attempt + 1 < maxAttempts && pollIntervalMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+    }
+  }
+
+  throw new Error(
+    `Timed out waiting for Soroban RPC confirmation (${sent.hash}).`,
+  );
+}
+
+/**
+ * Query a shareholder's on-chain position (`shares`, `claimable_dividends`,
+ * `claimed_dividends`) from `AgentTreasuryContract.get_shareholder`.
+ */
+export async function getShareholderPosition(
+  shareholderAddress: string,
+  serverOverride?: Pick<rpc.Server, "getAccount" | "simulateTransaction">,
+): Promise<ShareholderPositionView> {
+  const cfg = getStellarConfig();
+  const empty: ShareholderPositionView = {
+    address: shareholderAddress,
+    shares: 0,
+    claimableDividendsStroops: "0",
+    claimedDividendsStroops: "0",
+  };
+  if (!cfg.treasuryContractId) return empty;
+
+  try {
+    const server = (serverOverride ?? new rpc.Server(cfg.sorobanRpcUrl)) as rpc.Server;
+    const raw = await simulateRead<Record<string, unknown>>(
+      server,
+      cfg.treasuryContractId,
+      "get_shareholder",
+      [new Address(shareholderAddress).toScVal()],
+    );
+    return {
+      address: shareholderAddress,
+      shares: Number(raw.shares ?? 0),
+      claimableDividendsStroops: String(raw.claimable_dividends ?? 0),
+      claimedDividendsStroops: String(raw.claimed_dividends ?? 0),
+    };
+  } catch {
+    return empty;
+  }
 }
