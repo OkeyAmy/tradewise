@@ -4,6 +4,7 @@ import {
   nativeToScVal,
   rpc,
   scValToNative,
+  StrKey,
   TransactionBuilder,
   BASE_FEE,
 } from "@stellar/stellar-sdk";
@@ -335,4 +336,93 @@ export async function buildClaimDividendTxXdr(
 
   const prepared = await server.prepareTransaction(tx);
   return prepared.toXDR();
+}
+
+export interface SorobanSubmissionOutcome {
+  hash: string;
+  status: "confirmed" | "pending";
+  ledger?: number;
+}
+
+export type SorobanRpcTransport = Pick<
+  rpc.Server,
+  "sendTransaction" | "getTransaction"
+>;
+
+export async function submitSignedSorobanXdr(
+  signedXdr: string,
+  options: {
+    maxAttempts?: number;
+    pollIntervalMs?: number;
+    server?: SorobanRpcTransport;
+  } = {},
+): Promise<SorobanSubmissionOutcome> {
+  const cfg = getStellarConfig();
+  const parsedTx = TransactionBuilder.fromXDR(signedXdr, cfg.networkPassphrase);
+  const server = options.server ?? new rpc.Server(cfg.sorobanRpcUrl);
+
+  const sent = await server.sendTransaction(parsedTx);
+  if (sent.status === "ERROR") {
+    throw new Error(
+      `Soroban RPC rejected transaction${sent.hash ? ` (${sent.hash})` : ""}.`,
+    );
+  }
+
+  const maxAttempts = Math.max(1, options.maxAttempts ?? 15);
+  const pollIntervalMs = Math.max(0, options.pollIntervalMs ?? 1_000);
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const res = await server.getTransaction(sent.hash);
+    if (res.status === rpc.Api.GetTransactionStatus.SUCCESS) {
+      return { hash: sent.hash, status: "confirmed", ledger: res.ledger };
+    }
+    if (res.status === rpc.Api.GetTransactionStatus.FAILED) {
+      throw new Error(`Soroban transaction failed on-chain (${sent.hash}).`);
+    }
+    if (attempt + 1 < maxAttempts && pollIntervalMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+    }
+  }
+
+  return { hash: sent.hash, status: "pending" };
+}
+
+export async function getShareholderPosition(
+  shareholderAddress: string,
+): Promise<ShareholderPositionView> {
+  const trimmed = shareholderAddress.trim();
+  if (!StrKey.isValidEd25519PublicKey(trimmed)) {
+    throw new Error("Invalid Stellar G... public key for shareholder lookup.");
+  }
+  const cfg = getStellarConfig();
+  if (!cfg.treasuryContractId) {
+    return {
+      address: trimmed,
+      shares: 0,
+      claimableDividendsStroops: "0",
+      claimedDividendsStroops: "0",
+    };
+  }
+  try {
+    const server = new rpc.Server(cfg.sorobanRpcUrl);
+    const info = await simulateRead<Record<string, unknown>>(
+      server,
+      cfg.treasuryContractId,
+      "get_shareholder",
+      [new Address(trimmed).toScVal()],
+    );
+    return {
+      address: trimmed,
+      shares: Number(info.shares ?? 0),
+      claimableDividendsStroops: String(info.claimable_dividends ?? "0"),
+      claimedDividendsStroops: String(info.claimed_dividends ?? "0"),
+    };
+  } catch {
+    return {
+      address: trimmed,
+      shares: 0,
+      claimableDividendsStroops: "0",
+      claimedDividendsStroops: "0",
+    };
+  }
 }
